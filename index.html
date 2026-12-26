@@ -752,7 +752,9 @@ function syncPull(manual){
 }
 
 function syncMsg(e){
-  if(e === 403) return 'あいことばが違います。';
+  if(e === 403) return db.sync.token
+    ? 'ログインの期限が切れました。設定の「同期」で一度出て、Googleで入り直してください。'
+    : 'あいことばが違います。';
   if(e === 400) return 'アプリが古いようです。ページを再読み込みしてください。'
               + '（Windowsなら Ctrl+Shift+R）';
   if(e === '409') return '同時に書き込まれました。もう一度押してください。';
@@ -803,6 +805,9 @@ function onGoogle(res){
 }
 function googleLogout(){
   if(!confirm('このアカウントから出ます。この端末の記録は消えません。')) return;
+  // あずかり所の側の合鍵も消す。つながらなくても、この端末からは出る
+  if(db.sync.token) fetch(db.sync.url.replace(/\/+$/, '') + '/auth/logout',
+    {method:'POST', headers:{'x-token':db.sync.token}}).catch(() => {});
   delete db.sync.token;
   delete db.sync.email;
   saveQuiet();

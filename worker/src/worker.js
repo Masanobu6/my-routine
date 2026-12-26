@@ -30,6 +30,8 @@ const cors = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'content-type,x-key,x-token',
   'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS',
+  'x-content-type-options': 'nosniff',
+  'strict-transport-security': 'max-age=31536000',
 };
 const reply = (body, status, extra) =>
   new Response(body, {status, headers:Object.assign({}, cors, extra)});
@@ -71,8 +73,49 @@ async function verifyGoogle(idToken, clientId){
   if(body.aud !== clientId) return null;
   if(body.iss !== 'accounts.google.com' && body.iss !== 'https://accounts.google.com') return null;
   if((body.exp || 0) * 1000 < Date.now()) return null;
-  if(body.email_verified === false) return null;
+  if(!body.email || body.email_verified !== true) return null;
   return body;
+}
+
+/* ---- 端末トークン ----
+   KV には、トークンそのものではなくハッシュ（SHA-256）を置く。KV の中身が見えても使えない。
+   TOKEN_DAYS 使わなければ切れる。使っていれば RENEW_DAYS ごとに延びる。
+   古い形（ハッシュなし・期限なし）は LEGACY_UNTIL まで受けつけ、使われたら新しい形に移す。 */
+const DAY = 24 * 60 * 60;
+const TOKEN_DAYS = 90;
+const RENEW_DAYS = 7;
+const LEGACY_UNTIL = Date.UTC(2027, 2, 31);
+
+const allowedEmails = env =>
+  (env.ALLOW_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+// 許可リストが空のときは、だれも通さない
+const isAllowed = (env, email) => allowedEmails(env).includes(String(email || '').toLowerCase());
+
+async function tokenKey(token){
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return 'tokh:' + [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const putToken = (env, key, rec) =>
+  env.RECORDS.put(key, JSON.stringify(Object.assign({}, rec, {seen:Date.now()})),
+                  {expirationTtl:TOKEN_DAYS * DAY});
+
+async function checkToken(env, token){
+  if(!/^[0-9a-f-]{73}$/.test(token)) return null;
+  const key = await tokenKey(token);
+  let rec = JSON.parse(await env.RECORDS.get(key) || 'null');
+  if(rec){
+    if(!isAllowed(env, rec.email)) return null;      // 許可を外したら、出ている合鍵も止まる
+    if(Date.now() - (rec.seen || 0) > RENEW_DAYS * DAY * 1000) await putToken(env, key, rec);
+    return rec;
+  }
+  if(Date.now() > LEGACY_UNTIL) return null;
+  const old = 'tok:' + token;
+  rec = JSON.parse(await env.RECORDS.get(old) || 'null');
+  if(!rec || !isAllowed(env, rec.email)) return null;
+  await putToken(env, key, rec);
+  // KV は反映に時間がかかるので、すぐ消さずに1日だけ残す
+  await env.RECORDS.put(old, JSON.stringify(rec), {expirationTtl:DAY});
+  return rec;
 }
 
 /* ---- 参考URLから表紙を探す ----
@@ -162,12 +205,17 @@ export default {
     if(!env.WRITE_KEY) return reply('あいことばが未設定', 500);
 
     const url = new URL(req.url);
+    // 暗号化されていない http では受けない（手元の wrangler dev は除く）
+    if(url.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/.test(url.hostname)){
+      url.protocol = 'https:';
+      return reply(null, 308, {location:url.href});
+    }
     const path = url.pathname.replace(/\/+$/, '') || '/';
     let ok = safeEqual(req.headers.get('x-key') || '', env.WRITE_KEY);
     let who = ok ? 'あいことば' : null;
     const tok = req.headers.get('x-token');
     if(!ok && tok){
-      const rec = JSON.parse(await env.RECORDS.get('tok:' + tok) || 'null');
+      const rec = await checkToken(env, tok);
       if(rec){ ok = true; who = rec.email; }
     }
 
@@ -198,17 +246,26 @@ export default {
       try { claims = await verifyGoogle(body.idToken, env.GOOGLE_CLIENT_ID); }
       catch(e){ return json({error:'確認中に問題が起きました'}, 401); }
       if(!claims) return json({error:'Googleの身分証を確認できませんでした'}, 401);
-      const allow = (env.ALLOW_EMAILS || '').split(',').map(x => x.trim()).filter(Boolean);
-      if(allow.length && allow.indexOf(claims.email) < 0)
+      if(!allowedEmails(env).length) return json({error:'入ってよいアカウントが未設定です'}, 501);
+      if(!isAllowed(env, claims.email))
         return json({error:'このアカウントは許可されていません（' + claims.email + '）'}, 403);
       const token = crypto.randomUUID() + '-' + crypto.randomUUID();
-      await env.RECORDS.put('tok:' + token,
-        JSON.stringify({email:claims.email, name:claims.name || '', at:Date.now()}));
+      await putToken(env, await tokenKey(token),
+        {email:claims.email, name:claims.name || '', at:Date.now()});
       return json({token, email:claims.email, name:claims.name || ''});
     }
     if(path === '/auth/me' && req.method === 'GET'){
       if(!ok) return json({error:'入っていません'}, 403);
       return json({who});
+    }
+
+    /* ---- 出る（この端末の合鍵を消す） ---- */
+    if(path === '/auth/logout' && req.method === 'POST'){
+      if(tok && /^[0-9a-f-]{73}$/.test(tok)){
+        await env.RECORDS.delete(await tokenKey(tok));
+        await env.RECORDS.delete('tok:' + tok);
+      }
+      return json({ok:true});
     }
 
     /* ---- ここから先はすべて、あいことばか端末トークンが要る ---- */
